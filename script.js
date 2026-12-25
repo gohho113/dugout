@@ -2017,6 +2017,15 @@ const EVENTS = [
   },
 ];
 
+// 「まとめて進める」で、スタッフにおまかせしたときの答え（choices の番号）。お金を使わず、編成も変えない無難な方を選ぶ。
+// ここにない出来事（監督の去就・引退・日本代表・最新設備・大型契約など）は、おまかせでも必ず止まってGMが決める
+const AUTO_CHOICE = {
+  aceSlump: 0, cm: 0, youngster: 1, injury: 1, clinic: 0, digital: 0, ownerOrder: 1, scout: 1, hackVenue: 1, hackData: 1,
+  region: 1, bousai: 1, bibai: 1, yokosuka: 1, mascot: 1, proposal: 0, shikyu: 1, kidsPromise: 1,
+  spVisit: 2, spCollab: 1, spCM: 1, spDay: 1, spGift: 0, limitedUniform: 1, uniformContest: 1, baseballSchool: 1, foodElection: 1,
+  playerYoutube: 1, channelIdea: 1, snsEnjou: 0, youtuber: 1, oendan: 1, gaisen: 0, crowdfunding: 1, kitchenCar: 0, vtuber: 1, tradingCard: 1, drama: 1,
+};
+
 // ---------- 国際大会（実在の大会をもとにした架空の大会） ----------
 const INTL_TOURNAMENTS = [
   { id: 'classic', name: '世界野球クラシック', miss: 0 },
@@ -2313,18 +2322,28 @@ class GameState {
       || (this.off && this.off.tryout.find(x => x.id === id)) || (this.off && (this.off.mlb || []).find(x => x.id === id)) || null;
   }
   ownerOf(id) { return [...this.league.teams, ...this.league2.teams].find(t => t.players.some(p => p.id === id)) || null; }
+  // 出来事のデータ（だれに起きたか）。選手・首脳陣・スポンサーは、読み込んだあとも同じ相手を指すように、目印だけ保存する
   encodeData(data) {
+    const player = v => (this.findPlayer(v.id) ? { ref: v.id } : { player: v });
     const out = {};
     for (const [k, v] of Object.entries(data)) {
-      if (v instanceof Player) out[k] = this.findPlayer(v.id) ? { ref: v.id } : { player: v };
+      const role = v && Object.keys(this.staff).find(r => this.staff[r] === v), sp = this.finance.sponsors.indexOf(v);
+      if (v instanceof Player) out[k] = player(v);
+      else if (Array.isArray(v) && v.some(x => x instanceof Player)) out[k] = { list: v.map(player) };
+      else if (role) out[k] = { staff: role };
+      else if (sp >= 0) out[k] = { sponsor: sp };
       else out[k] = { value: v };
     }
     return out;
   }
   decodeData(data) {
+    const player = v => ('ref' in v ? this.findPlayer(v.ref) : makePlayer(v.player));
+    // 前の版のセーブでは、選手の配列（日本代表）がただのデータとして保存されている
+    const old = v => (Array.isArray(v) && v.length && v.every(x => x && x.id && x.stats) ? v.map(x => this.findPlayer(x.id) || makePlayer(x)) : v);
     const out = {};
     for (const [k, v] of Object.entries(data)) {
-      out[k] = 'ref' in v ? this.findPlayer(v.ref) : 'player' in v ? makePlayer(v.player) : v.value;
+      out[k] = 'ref' in v || 'player' in v ? player(v) : 'list' in v ? v.list.map(player)
+        : 'staff' in v ? this.staff[v.staff] : 'sponsor' in v ? this.finance.sponsors[v.sponsor] : old(v.value);
     }
     return out;
   }
@@ -2456,6 +2475,7 @@ class GameState {
     const g = this.league.schedule[this.gameIndex];
     return g ? { ...g, opponent: this.league.team(g.opponentId) } : null;
   }
+  get gamesLeft() { return Math.max(0, this.rules.gamesPerSeason - this.gameIndex); }
   get isSeasonOver() { return this.gameIndex >= this.rules.gamesPerSeason; }
   get isFired() { return !!this.firedReason; }
   get canPlay() { return !!this.nextGame && !this.isFired && !this.pendingEvent && !!this.goal; }
@@ -2515,6 +2535,121 @@ class GameState {
     res.highlights = this.highlights(res);
     this.commit(res);
     return res;
+  }
+
+  // 数試合まとめて進める。auto：GMの決断をスタッフにおまかせする（大事な決断では止まる）
+  playMany(n, auto) {
+    const before = { funds: this.finance.funds, fans: this.finance.fans, owner: this.ownerRating };
+    const from = this.results.length, decisions = [], missed = [];
+    let reason = 'count';
+    for (let played = 0; played < n;) {
+      if (this.pendingEvent) {
+        const { def, data } = this.pendingEvent, i = auto ? AUTO_CHOICE[def.id] : undefined;
+        const q = i === undefined ? '' : def.text(this, data), label = i === undefined ? '' : evText(def.choices[i].label, this, data);
+        const text = i === undefined ? null : this.resolveEvent(i);
+        if (text === null) { reason = 'decision'; break; }
+        decisions.push({ q, label, text });
+      }
+      const offer = this.tradeOffer;
+      if (!this.playNextGame()) break;
+      played++;
+      if (offer && !this.tradeOffer) missed.push(offer);
+      if (this.isSeasonOver) { reason = 'season'; break; }
+      if (before.funds >= 0 && this.finance.funds < 0) { reason = 'funds'; break; }
+      if (!auto && this.tradeOffer && this.tradeOffer !== offer) { reason = 'trade'; break; }
+    }
+    return { reason, decisions, missed: missed.length, games: this.results.slice(from),
+      funds: this.finance.funds - before.funds, fans: this.finance.fans - before.fans, owner: this.ownerRating - before.owner };
+  }
+
+  // ---- 名前を変える ----
+  // 球団名・略称・球場名・GM名（今日のお題は球団が決まっているので、GM名だけ）
+  renameClub({ teamName, short, stadium, gm }) {
+    const pf = this.profile, clean = (v, n) => String(v || '').replace(/[\s　]+/g, ' ').trim().slice(0, n);
+    gm = clean(gm, 12);
+    if (this.daily) { teamName = pf.teamName; short = pf.short; stadium = this.naming ? this.naming.original : pf.stadium; }
+    teamName = clean(teamName, 16); short = clean(short, 3); stadium = clean(stadium, 20);
+    const missing = [[teamName, '球団名'], [short, '略称'], [stadium, '球場名'], [gm, 'GM名']].filter(([v]) => !v).map(([, l]) => l);
+    if (missing.length) return { ok: false, text: `${missing.join('・')}を入力してください` };
+    const others = [...this.league.opponents, ...this.league2.teams];
+    if (others.some(t => t.name === teamName)) return { ok: false, text: `「${teamName}」は、ほかの球団が使っています` };
+    if (short !== pf.short && others.some(t => t.short === short)) return { ok: false, text: `略称「${short}」は、ほかの球団が使っています` };
+    const old = { name: this.team.name, short: this.team.short, gm: pf.gm, stadium: this.naming ? this.naming.original : pf.stadium, chest: chestText(pf), shown: pf.stadium };
+    const changed = [];
+    if (gm !== old.gm) { pf.gm = gm; changed.push(`GM名「${gm}」`); }
+    if (teamName !== old.name) { pf.teamName = this.team.name = teamName; changed.push(`球団名「${teamName}」`); }
+    if (short !== old.short) {
+      pf.short = this.team.short = short; changed.push(`略称「${short}」`);
+      // 企業の名前がついた球場は、うしろについている略称も合わせる
+      if (this.naming && pf.stadium.endsWith(old.short)) pf.stadium = pf.stadium.slice(0, -old.short.length) + short;
+    }
+    if (stadium !== old.stadium) {
+      if (this.naming) this.naming.original = stadium; else pf.stadium = stadium;
+      changed.push(`球場名「${stadium}」`);
+    }
+    if (!changed.length) return { ok: true, same: true, text: '名前は変わっていません' };
+    const park = this.stadiumHistory[this.stadiumHistory.length - 1];
+    if (park && park.name === old.shown) park.name = pf.stadium;
+    else if (park && park.name === old.stadium) park.name = stadium;
+    // 胸の文字がはじめのままなら、新しい名前に合わせる（自分で変えた文字はそのまま）
+    const chest = chestText(pf);
+    [pf.uniform, this.limitedUniform && this.limitedUniform.base].forEach(u => { if (u && u.text === old.chest) u.text = chest; });
+    // 直前の試合とシーズン結果にも、新しい名前を出す
+    const L = this.lastGame;
+    if (L) Object.assign(L.home ? L.homeTeam : L.away, { name: teamName, short });
+    const S = this.seasonSummary;
+    if (S) {
+      (S.standings || []).forEach(r => { if (r.me) r.name = teamName; });
+      if (S.post && S.post.champion === old.name) S.post.champion = teamName;
+    }
+    this.addNews('event', `${changed.join('・')}に変更した`);
+    return { ok: true, text: `${changed.join('・')}に変えました` };
+  }
+  // 背番号 n をつけている自分の選手（p 以外）
+  numberOwner(n, p) { return this.team.players.find(x => x !== p && x.number === n) || null; }
+  // 選手の登録名と背番号（育成選手は名前だけ）。ほかの選手の番号を選んだら入れ替える
+  renamePlayer(id, { sei, mei, number }) {
+    const farm = this.team.farm.find(x => x.id === id), p = farm || this.team.players.find(x => x.id === id);
+    if (!p) return { ok: false, text: '選手が見つかりません' };
+    const clean = v => String(v || '').replace(/[\s　<>&"'`]/g, '').slice(0, 6);
+    sei = clean(sei); mei = clean(mei);
+    if (!sei) return { ok: false, text: '名字（登録名）を入力してください' };
+    const name = mei ? `${sei} ${mei}` : sei, old = { name: p.name, number: p.number };
+    if ([...this.team.players, ...this.team.farm].some(x => x !== p && x.name === name)) return { ok: false, text: `「${name}」という選手がもういます` };
+    let swap = null;
+    if (!farm) {
+      const raw = String(number ?? '').trim().replace(/[０-９]/g, c => String.fromCharCode(c.charCodeAt(0) - 0xFEE0));
+      if (!/^\d{1,2}$/.test(raw)) return { ok: false, text: '背番号は0〜99の数字で入力してください' };
+      const n = Number(raw);
+      if (n !== p.number) {
+        const lock = this.numberLock(n, p);
+        if (lock) return { ok: false, text: lock };
+        swap = this.numberOwner(n, p);
+        if (swap) swap.number = p.number;
+        p.number = n;
+      }
+    }
+    if (name === old.name && p.number === old.number) return { ok: true, same: true, text: '名前も背番号も変わっていません' };
+    if (name !== old.name) {
+      p.name = name;
+      PlayerFactory.usedNames.add(name);
+      (this.retiredNumbers || []).forEach(r => { if (p.retiring && r.number === old.number && r.name === old.name) r.name = name; });
+    }
+    const S = this.seasonSummary;
+    if (S && S.mvp && S.mvp.name === old.name) Object.assign(S.mvp, { name, number: p.number });
+    else if (S && S.mvp && swap && S.mvp.name === swap.name) S.mvp.number = swap.number;
+    const parts = [];
+    if (name !== old.name) parts.push(`${old.name} → ${name}`);
+    if (p.number !== old.number) parts.push(`背番号${old.number} → ${p.number}${swap ? `（${swap.name}と入れ替え）` : ''}`);
+    this.addNews('move', `登録変更：${name !== old.name ? '' : `${name} `}${parts.join('・')}`);
+    return { ok: true, text: `登録を変えました：${parts.join('・')}` };
+  }
+  // その背番号にできない理由（なければ null）
+  numberLock(n, p) {
+    const ret = (this.retiredNumbers || []).map(r => r.number);
+    if (n !== p.number && ret.includes(n)) return `背番号${n}は永久欠番です`;
+    if (n !== p.number && ret.includes(p.number)) return `${p.name}の背番号${p.number}は永久欠番になるので変えられません`;
+    return null;
   }
 
   // 試合のハイライト（短い文章を数行）
@@ -4199,6 +4334,7 @@ const UI = {
   planGoal: null,                        // 開幕前に選んでいる目標・方針
   planStrategy: null,
   parkSel: null,                         // 移転先として選んでいる球場
+  batchAuto: (() => { try { return localStorage.getItem('dugout-public-batch') !== 'stop'; } catch (e) { return true; } })(),   // まとめて進めるとき、決断をおまかせにするか
   draftMsg: null,
 
   // はじめてのガイド（1年目だけ。profile.tut：進んだ手順、-1 で終わり）
@@ -4298,9 +4434,9 @@ const UI = {
       </div>
       ${s.isSeasonOver && s.seasonSummary && !s.isFired
         ? `<button class="btn btn-play" data-act="startDraft"><span>ドラフト会議へ</span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5l11 7-11 7z"/></svg></button>`
-        : `<button class="btn btn-play" data-act="play" ${s.canPlay ? '' : 'disabled'}>
+        : `<div class="hero-play"><button class="btn btn-play" data-act="play" ${s.canPlay ? '' : 'disabled'}>
         <span>${s.needsPlan ? '先に方針を' : ev ? '先に決断を' : '試合をする'}</span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5l11 7-11 7z"/></svg>
-      </button>`}
+      </button>${s.gamesLeft >= 2 ? `<button class="btn-sm btn-batch" data-act="batchOpen" ${s.canPlay ? '' : 'disabled'}>まとめて進める</button>` : ''}</div>`}
     </div>`;
 
     // 直前の試合結果
@@ -4507,7 +4643,7 @@ const UI = {
     const fieldOf = Object.fromEntries(Object.entries(field).map(([pos, v]) => [v.p.id, { pos, penalty: v.penalty }]));
     const starters = t.batters.filter(p => p.starter).length;
 
-    const nameCell = p => `<div class="p-name">${condIcon(p.condition)} ${E(p.name)}${!p.active ? '<span class="p-flag ni">2軍</span>' : p.benchOut ? '<span class="p-flag">ベンチ外</span>' : ''}${p.injured ? `<span class="inj">ケガ あと${p.injured}試合</span>` : ''}${p.away ? `<span class="p-flag">日本代表 あと${p.away}試合</span>` : ''}${p.rest ? '<span class="p-flag">休養中</span>' : ''}${p.retiring ? '<span class="p-flag gold">今季で引退</span>' : ''}${p.story && p.story.star ? '<span class="p-flag gold">生え抜きの星</span>' : ''}</div>
+    const nameCell = p => `<div class="p-name">${condIcon(p.condition)} ${E(p.name)}${this.editBtn(p)}${!p.active ? '<span class="p-flag ni">2軍</span>' : p.benchOut ? '<span class="p-flag">ベンチ外</span>' : ''}${p.injured ? `<span class="inj">ケガ あと${p.injured}試合</span>` : ''}${p.away ? `<span class="p-flag">日本代表 あと${p.away}試合</span>` : ''}${p.rest ? '<span class="p-flag">休養中</span>' : ''}${p.retiring ? '<span class="p-flag gold">今季で引退</span>' : ''}${p.story && p.story.star ? '<span class="p-flag gold">生え抜きの星</span>' : ''}</div>
       <div class="p-meta">${p.age}歳・${p.throws}投${p.bats}打・伸びしろ ${Util.rankOf(p.potential)}</div><div class="exp" title="経験値 ${p.exp}/10"><i style="width:${p.exp * 10}%"></i></div>`;
     const releaseBtn = p => {
       const why = s.canRelease(p);
@@ -4537,7 +4673,7 @@ const UI = {
       <div class="view-head"><h1 class="view-title">編成</h1>
         <div class="view-sub">支配下 ${t.players.length}/${s.rules.maxRoster}人 ／ 1軍 ${s.activeCount}/${s.rules.maxActive}人 ／ 育成 ${t.farm.length}${capText(s.rules.maxFarm)} ／ スタメン ${starters}/9人 ／ 年俸総額 ${Util.money(t.payroll)} ／ チーム総合 ${Util.rankOf(t.overall)}（${t.overall}）</div></div>
       ${this.rosterTabs()}
-      <p class="muted small" style="margin:0">調子の顔を見て、スタメンと先発ローテを決めよう。試合に出ると経験値がたまり、能力が上がる（若い選手ほど早い）。スタメンが9人に足りないときは控えから自動で補う。</p>
+      <p class="muted small" style="margin:0">調子の顔を見て、スタメンと先発ローテを決めよう。試合に出ると経験値がたまり、能力が上がる（若い選手ほど早い）。スタメンが9人に足りないときは控えから自動で補う。選手一覧の名前の横にあるえんぴつを押すと、登録名と背番号を変えられる。</p>
       <div class="two-col">${this.fieldHTML(field)}${this.battingHTML(fieldOf)}</div>
       <div class="toolbar">
         <div class="chips" role="group" aria-label="表示する選手">
@@ -4698,7 +4834,7 @@ const UI = {
       ${farm.length ? `<div class="table-card"><div class="table-scroll"><table class="roster">
         <thead><tr><th>名前</th><th>ポジション</th><th class="c">総合</th><th class="c">伸びしろ</th><th>能力</th><th class="r">年俸</th><th></th></tr></thead><tbody>
         ${farm.map(p => `<tr>
-          <td><div class="p-name">${E(p.name)}</div><div class="p-meta">${p.age}歳・${E(p.draft || '')}・${E(p.school || '')}</div><div class="exp" title="経験値 ${p.exp}/10"><i style="width:${p.exp * 10}%"></i></div></td>
+          <td><div class="p-name">${E(p.name)}${this.editBtn(p)}</div><div class="p-meta">${p.age}歳・${E(p.draft || '')}・${E(p.school || '')}</div><div class="exp" title="経験値 ${p.exp}/10"><i style="width:${p.exp * 10}%"></i></div></td>
           <td>${posLabel(p)}</td>
           <td class="c">${Util.rankBadge(p.overall)}</td><td class="c">${Util.rankBadge(p.potential)}</td>
           <td><div class="abil">${p.isPitcher
@@ -5229,9 +5365,10 @@ const UI = {
 `;
     // 球団：本拠地・ユニフォーム・難易度・セーブ
     $('view-club').innerHTML = `
-      ${viewHead('球団', '本拠地とユニフォーム、球団の歴史、ゲームの設定とセーブ')}
+      ${viewHead('球団', '本拠地とユニフォーム、球団名、球団の歴史、ゲームの設定とセーブ')}
       ${this.stadiumHTML()}
       ${this.uniformHTML()}
+      ${this.namesHTML()}
       ${this.historyHTML()}
       <div class="card">
         <h2 class="card-title">難易度</h2>
@@ -5282,6 +5419,100 @@ const UI = {
         </div>`;
       }).join('')}</div>
     </div>`;
+  },
+
+  // 選手の名前の横につける、えんぴつのボタン
+  editBtn(p) {
+    return `<button type="button" class="name-edit" data-act="playerEdit" data-id="${p.id}" aria-label="${E(p.name)}の名前と背番号を変える" title="名前・背番号を変える"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 16.5V20h3.5L18 9.5 14.5 6 4 16.5zM20.3 7.2a1 1 0 0 0 0-1.4l-2.1-2.1a1 1 0 0 0-1.4 0L15.3 5.2l3.500 3.500 1.500-1.500z"/></svg></button>`;
+  },
+  // 選手の登録名・背番号を変える画面
+  playerEditHTML(p, err = '') {
+    const farm = game.team.farm.includes(p), [sei, ...rest] = p.name.split(' ');
+    return `<div class="modal-body uni-modal"><h2 class="card-title" id="modalTitle">選手の登録を変える</h2>
+      <p class="muted small" style="margin:0">${E(p.name)}（${E(p.isPitcher ? p.role : p.position)}・${p.age}歳${farm ? '・育成' : `・背番号${p.number}`}）</p>
+      <form class="uni-edit ${farm ? 'pe-farm' : ''}" data-form="player" novalidate>
+        ${farm ? '' : `<div class="uni-preview" id="peUni">${uniformSVG(game.profile.uniform, p.number)}</div>`}
+        <div class="uni-form">
+          <div class="pe-names">
+            <label class="uni-row"><span class="uni-label">名字（登録名）</span><input id="peSei" maxlength="6" value="${E(sei)}" autocomplete="off"></label>
+            <label class="uni-row"><span class="uni-label">名前（なくてもOK）</span><input id="peMei" maxlength="6" value="${E(rest.join(''))}" autocomplete="off"></label>
+          </div>
+          ${farm ? '<p class="muted small" style="margin:0">背番号は、支配下登録してから変えられます。</p>' : `<label class="uni-row"><span class="uni-label">背番号（0〜99）</span><input id="peNum" class="pe-num" inputmode="numeric" maxlength="2" value="${p.number}" autocomplete="off"></label>
+          <p class="pe-hint small" id="peHint" role="status"></p>`}
+          <p class="setup-error" id="peError" role="alert" ${err ? '' : 'hidden'}>${E(err)}</p>
+          <div class="modal-actions"><button type="submit" class="btn btn-main" id="peSave" data-act="playerSave" data-id="${p.id}">この登録にする</button>
+            <button type="button" class="btn btn-ghost" data-act="uniClose">やめる</button></div>
+        </div></form></div>`;
+  },
+  // 背番号を打ちかえるたびに、絵と「だれが使っているか」を出す
+  updatePlayerEdit() {
+    const p = game.findPlayer($('peSave').dataset.id), raw = $('peNum').value.trim().replace(/[０-９]/g, c => String.fromCharCode(c.charCodeAt(0) - 0xFEE0));
+    const ok = /^\d{1,2}$/.test(raw), n = Number(raw);
+    const lock = ok ? game.numberLock(n, p) : raw ? '0〜99の数字で入力してください' : '';
+    const own = ok && !lock && n !== p.number ? game.numberOwner(n, p) : null;
+    if (ok) $('peUni').innerHTML = uniformSVG(game.profile.uniform, n);
+    $('peHint').textContent = lock || (own ? `${n}番は${own.name}が使っています。決めると、${own.name}が${p.number}番になります` : ok && n !== p.number ? `${n}番は空いています` : '');
+    $('peHint').classList.toggle('bad', !!lock);
+    $('peSave').textContent = own ? '背番号を入れ替えて決める' : 'この登録にする';
+  },
+  // 球団名・GM名のカードと、変える画面
+  namesHTML() {
+    const s = game, pf = s.profile;
+    const row = (l, v) => `<div><dt>${l}</dt><dd>${E(v)}</dd></div>`;
+    return `<div class="card"><h2 class="card-title">球団名・GM名</h2>
+      <dl class="report names-list">${row('球団名', s.team.name)}${row('略称', s.team.short)}${row('球場名', pf.stadium)}${row('GM名', pf.gm)}</dl>
+      <div class="row-actions"><button class="btn btn-main" data-act="namesOpen">${s.daily ? 'GM名を変える' : '名前を変える'}</button></div></div>`;
+  },
+  namesEditHTML() {
+    const s = game, pf = s.profile;
+    const field = (id, label, v, max) => `<label class="uni-row"><span class="uni-label">${label}</span><input id="${id}" maxlength="${max}" value="${E(v)}" autocomplete="off"></label>`;
+    return `<div class="modal-body uni-modal"><h2 class="card-title" id="modalTitle">${s.daily ? 'GM名を変える' : '球団名・GM名を変える'}</h2>
+      <form class="uni-form" data-form="names" novalidate>
+        ${s.daily ? '<p class="muted small" style="margin:0">今日のお題は球団が決まっているので、変えられるのはGM名だけです。</p>' : `
+        ${field('nmTeam', '球団名（16文字まで）', s.team.name, 16)}
+        ${field('nmShort', '略称（スコアボードに出る3文字まで）', s.team.short, 3)}
+        ${field('nmPark', s.naming ? `球場名（今は企業の名前がついています。契約が終わると出る名前）` : '球場名（20文字まで）', s.naming ? s.naming.original : pf.stadium, 20)}`}
+        ${field('nmGm', 'GM名（12文字まで）', pf.gm, 12)}
+        ${s.daily ? '' : '<p class="muted small" style="margin:0">お金はかかりません。担当している地域と、これまでの記録はそのままです。ユニフォームの胸の文字は、はじめのままなら新しい略称に変わります（自分で変えた文字はそのまま）。</p>'}
+        <p class="setup-error" id="nmError" role="alert" hidden></p>
+        <div class="modal-actions"><button type="submit" class="btn btn-main" data-act="namesSave">この名前にする</button>
+          <button type="button" class="btn btn-ghost" data-act="uniClose">やめる</button></div>
+      </form></div>`;
+  },
+
+  // 数試合まとめて進める：決断をどうするか選んで、試合数のボタンで始める
+  batchHTML() {
+    const left = game.gamesLeft, auto = this.batchAuto;
+    const mode = (k, on, b, t) => `<button type="button" class="diff-opt ${on ? 'on' : ''}" data-act="batchMode" data-k="${k}" aria-pressed="${on}"><b>${b}</b><span>${t}</span></button>`;
+    return `<div class="modal-body batch-modal"><h2 class="card-title" id="modalTitle">まとめて進める</h2>
+      <p class="muted small" style="margin:0">今シーズンは残り${left}試合。</p>
+      <div class="uni-row"><div class="uni-label">途中で「GMの決断」が来たら</div><div class="diff-opts">
+        ${mode('auto', auto, 'スタッフにおまかせ', 'お金を使わない無難な答えで進める。引退・監督の去就・日本代表・最新設備など、大事な決断では止まる。トレードの申し込みでは止まらない')}
+        ${mode('stop', !auto, '毎回止まって自分で決める', '決断かトレードの申し込みが来たところで止まる')}</div></div>
+      <div class="uni-row"><div class="uni-label">何試合進める？</div><div class="batch-go">
+        ${[3, 5].filter(n => n < left).map(n => `<button class="btn btn-main" data-act="batchGo" data-n="${n}">${n}試合</button>`).join('')}
+        <button class="btn btn-main" data-act="batchGo" data-n="${left}">最終戦まで（${left}試合）</button></div></div>
+      <p class="muted small" style="margin:0">資金がマイナスになったときも止まります。</p>
+      <div class="modal-actions"><button class="btn btn-ghost" data-act="uniClose">やめる</button></div></div>`;
+  },
+  batchResultHTML(r) {
+    const s = game, c = o => r.games.filter(g => g.outcome === o).length, w = c('win'), l = c('lose'), d = c('draw');
+    const why = r.reason === 'season' ? 'レギュラーシーズンの全日程が終わりました。'
+      : r.reason === 'decision' ? `${this.batchAuto ? '大事な' : ''}「GMの決断」が来たので止まりました。ホームで答えてください。`
+      : r.reason === 'funds' ? '資金がマイナスになったので止まりました。経営タブで見直そう。'
+      : r.reason === 'trade' ? 'トレードの申し込みが来たので止まりました。補強タブで返事ができます。'
+      : s.pendingEvent ? '次の試合の前に「GMの決断」が来ています。' : '';
+    const trade = [r.reason !== 'trade' && s.tradeOffer ? 'トレードの申し込みが来ています（補強タブ）。' : '', r.missed ? `返事をしないまま取り下げられたトレードの申し込みが${r.missed}件ありました。` : ''].join('');
+    const mark = { win: '○', lose: '●', draw: '△' };
+    return `<div class="modal-head ${w < l ? 'bad' : ''}"><div class="eyebrow">まとめて進めた結果（${r.games.length}試合）</div><div class="big" id="modalTitle">${w}勝${l}敗${d ? `${d}分` : ''}</div>
+        <div>${s.season}年 ${s.record.w}勝${s.record.l}敗${s.record.d ? `${s.record.d}分` : ''}・${s.league.rankOf(s.team.id)}位</div></div>
+      <div class="modal-body">
+        ${why || trade ? `<p class="batch-why" style="margin:0">${why}${trade}</p>` : ''}
+        <div class="result-grid batch-sum"><div><small>資金</small><b class="${r.funds < 0 ? 'bad' : 'good'}">${Util.signedMoney(r.funds)}</b></div>
+          <div><small>ファン</small><b>${Util.signed(r.fans)}人</b></div><div><small>オーナー評価</small><b>${Util.signed(r.owner)}%</b></div></div>
+        <ul class="batch-games">${r.games.map(g => `<li class="${g.outcome}"><span class="muted">第${g.no}戦</span><b>${mark[g.outcome]} ${g.my}-${g.opp}</b><span>${E(g.opponent)}${g.home ? '' : '（ビジター）'}</span></li>`).join('')}</ul>
+        ${r.decisions.length ? `<details class="setup-more" ${r.decisions.length <= 3 ? 'open' : ''}><summary>スタッフが決めたこと（${r.decisions.length}件）</summary><ul class="batch-dec">${r.decisions.map(x => `<li><span class="muted small">${E(x.q)}</span><b>${E(x.label)}</b><span>${E(x.text)}</span></li>`).join('')}</ul></details>` : ''}
+        <div class="modal-actions"><button class="btn btn-main" data-act="batchClose">${s.seasonSummary ? 'シーズンの結果を見る' : 'ホームへ'}</button></div></div>`;
   },
 
   // ユニフォーム：今のデザインと、デザインを変えるボタン
@@ -5595,6 +5826,35 @@ const UI = {
           else if (game.seasonSummary) this.showResult();
           return;
         }
+        case 'batchOpen': this.openModal(this.batchHTML()); return;
+        case 'batchMode': {
+          this.batchAuto = el.dataset.k === 'auto';
+          try { localStorage.setItem('dugout-public-batch', el.dataset.k); } catch (e2) { /* 無視 */ }
+          this.openModal(this.batchHTML()); return;
+        }
+        case 'batchGo': {
+          if (!game.canPlay) { this.closeModal(); return; }
+          const r = game.playMany(Number(el.dataset.n), this.batchAuto);
+          this.renderAll();
+          this.openModal(this.batchResultHTML(r));
+          $('modalBox').scrollTop = 0;
+          return;
+        }
+        case 'batchClose': this.closeModal(); window.scrollTo({ top: 0 }); if (game.isFired) this.showFired(); else if (game.seasonSummary) this.showResult(); return;
+        case 'playerEdit': { const p = game.findPlayer(id); if (p) this.openModal(this.playerEditHTML(p)); return; }
+        case 'playerSave': {
+          const r = game.renamePlayer(id, { sei: $('peSei').value, mei: $('peMei').value, number: $('peNum') ? $('peNum').value : null });
+          if (!r.ok) { $('peError').textContent = r.text; $('peError').hidden = false; return; }
+          this.closeModal(); this.toast(r.text); break;
+        }
+        case 'namesOpen': this.openModal(this.namesEditHTML()); return;
+        case 'namesSave': {
+          const v = k => ($(k) ? $(k).value : null);
+          const r = game.renameClub({ teamName: v('nmTeam'), short: v('nmShort'), stadium: v('nmPark'), gm: v('nmGm') });
+          if (!r.ok) { $('nmError').textContent = r.text; $('nmError').hidden = false; return; }
+          try { localStorage.setItem('dugout-public-gm', game.profile.gm); } catch (e2) { /* 無視 */ }
+          this.closeModal(); this.toast(r.text); break;
+        }
         case 'choose': {
           const text = game.resolveEvent(Number(el.dataset.i));
           if (text) this.toast(text);
@@ -5738,6 +5998,8 @@ const UI = {
       this.renderAll();
     });
 
+    // 入力画面で Enter を押したときも、ページを読み込みなおさない（決定ボタンのクリックとして処理する）
+    document.addEventListener('submit', e => { if (e.target.dataset.form) e.preventDefault(); });
     document.addEventListener('change', e => {
       const t = e.target;
       if (t.id === 'rosterSort') { this.rosterSort = t.value; this.renderRoster(); }
@@ -5754,6 +6016,7 @@ const UI = {
       }
     });
     document.addEventListener('input', e => {
+      if (e.target.id === 'peNum') { this.updatePlayerEdit(); return; }
       if (e.target.id === 'uniText' && this.uniDraft) {   // 胸の文字はその場で絵に反映
         this.uniDraft.text = e.target.value;
         $('uniPreview').innerHTML = uniformSVG(this.uniDraft, game.team.players[0] ? game.team.players[0].number : 18);

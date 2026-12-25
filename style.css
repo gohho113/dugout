@@ -1090,3 +1090,32 @@ body.on-start .tutorial{display:none}
 @media (max-width:959px){.daily-cond{grid-template-columns:repeat(2,minmax(0,1fr))}.daily-cond>div:first-child{grid-column:1 / -1}}
 .title-box .tb-main .daily-card .row-actions{justify-content:center}
 .install-sub{display:block;font-size:12px;opacity:.85;margin-top:2px}
+
+/* ---------- 名前を変える・まとめて進める ---------- */
+.name-edit{display:inline-grid;place-items:center;width:32px;height:32px;margin:-6px 0 -6px 2px;padding:0;border:0;background:none;color:#a9c4ff;vertical-align:middle;cursor:pointer}
+.name-edit svg{width:15px;height:15px;fill:currentColor}
+.name-edit:hover,.name-edit:focus-visible{color:var(--lamp,#ffd23f)}
+.pe-names{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+.uni-row input.pe-num{width:96px;font-family:var(--f-num);font-weight:700;font-size:22px;text-align:center}
+.pe-hint{margin:0;min-height:1.5em;color:var(--lamp,#ffd23f);font-weight:700}
+.pe-hint.bad{color:var(--bad)}
+.uni-edit.pe-farm{grid-template-columns:minmax(0,1fr)}
+.names-list{margin-bottom:12px}
+.names-list dd{font-family:inherit;text-align:right;overflow-wrap:anywhere}
+.hero-play{display:grid;gap:10px;justify-items:stretch}
+.btn-batch{min-height:44px;color:#fff;text-align:center}
+.batch-go{display:flex;flex-wrap:wrap;gap:10px}
+.batch-go .btn{flex:1 1 auto}
+.batch-why{font-weight:700;line-height:1.6}
+.batch-sum{grid-template-columns:minmax(0,1.5fr) minmax(0,1.1fr) minmax(0,1.1fr)!important}
+.batch-sum b{white-space:nowrap;font-size:clamp(15px,4.2vw,18px)}
+.batch-sum small{white-space:nowrap}
+.batch-games,.batch-dec{list-style:none;margin:0;padding:0;display:grid}
+.batch-games{grid-template-columns:repeat(auto-fill,minmax(270px,1fr));gap:0 18px}
+@media (min-width:601px){.modal-box:has(.batch-games){width:min(680px,100%)}}
+.batch-games li{display:grid;grid-template-columns:4.2em 5em minmax(0,1fr);gap:6px;align-items:baseline;padding:6px 0;border-top:1px dashed var(--line);font-size:14px}
+.batch-games b{font-family:var(--f-num)}
+.batch-games .win b{color:var(--lamp,#ffd23f)}
+.batch-games .lose b{color:var(--muted)}
+.batch-dec{gap:12px}
+.batch-dec li{display:grid;gap:2px;font-size:14px;line-height:1.5}
